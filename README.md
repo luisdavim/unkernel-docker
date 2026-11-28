@@ -1,0 +1,113 @@
+# unkernel-docker
+
+Run Docker in Termux (without root or QEMU) inside an isolated Debian VM powered by [unkernel](https://github.com/pithings/unkernel).
+
+`docker-vm.mjs` manages a background VM, persists Docker images and packages on a sparse ext4 disk image in `~/.unkernel-docker`, mounts your `$HOME` directory at the same path inside the VM, exposes the Docker daemon over both a Unix socket and TCP, and automatically forwards container/guest ports to `127.0.0.1` on the host.
+
+This is similar to https://github.com/luisdavim/termux-qemu-docker but using `unkernel` instead of `QEMU`.
+The idea is to provide a similar UX to [lima](github.com/lima-vm/lima) and [colima](github.com/abiosoft/colima) but with support for Android Termux.
+
+## Features
+
+- **No QEMU required**: Boots a Debian VM via WebAssembly (`unkernel`).
+- **Persistent storage**: Stores `/var/lib/docker` and installed runtime packages on a 16 GB sparse ext4 image (`~/.unkernel-docker/docker-data.img`).
+- **Consistent path mapping**: Mounts `$HOME` at the exact same path inside the VM so bind mounts and `docker` commands work seamlessly from your working directory.
+- **Automatic port forwarding**: Discovers container `PortBindings` and guest listening TCP ports (`>= 1024`) and forwards them to `127.0.0.1` on Termux.
+- **Transparent `-p` support**: Proxies both the Unix socket and TCP API, rewriting `default`/`bridge` `NetworkMode` to `host` on container creation so `-p HOST:CONTAINER` works even from the native Termux `docker` CLI.
+- **Interactive shell & wrapper**: Run `exec` for a shell in the VM or `docker` to run commands without needing a local `docker` client.
+
+## Prerequisites
+
+- **Node.js `>= 24`** (required by `unkernel`)
+- **`e2fsprogs`** (for `mkfs.ext4`)
+
+On Termux:
+
+```sh
+pkg install -y nodejs e2fsprogs
+```
+
+Install npm dependencies in this repository:
+
+```sh
+npm install
+```
+
+## Quick Start
+
+Start the VM in the background:
+
+```sh
+node ./docker-vm.mjs start
+```
+
+> **Note:** The first boot is expected to be slower (a few minutes) because it downloads the Debian image (cached in `~/.cache/unkernel`), formats the sparse disk image, and installs `socat` and Docker inside the VM. After that, subsequent boots restore from the persistent disk snapshot and are fast.
+
+Once healthy, connect your native `docker` CLI using either the Unix socket or TCP:
+
+```sh
+export DOCKER_HOST=unix://${HOME}/.unkernel-docker/docker.sock
+```
+
+or:
+
+```sh
+export DOCKER_HOST=tcp://localhost:2375
+```
+
+Then run Docker as usual:
+
+```sh
+docker run --rm hello-world
+docker run --name some-nginx -it --rm -p 8080:80 nginx
+```
+
+Exposed ports (`>= 1024`) are automatically forwarded to `127.0.0.1:<port>` on the host (e.g. `http://127.0.0.1:8080`).
+
+## Commands
+
+| Command                                 | Description                                                                |
+| --------------------------------------- | -------------------------------------------------------------------------- |
+| `node ./docker-vm.mjs start`            | Start the VM daemon in the background and wait until healthy               |
+| `node ./docker-vm.mjs status`           | Show VM status, stage, PID, and forwarded ports as JSON                    |
+| `node ./docker-vm.mjs exec`             | Open an interactive root shell inside the VM                               |
+| `node ./docker-vm.mjs exec <cmd...>`    | Run a command inside the VM                                                |
+| `node ./docker-vm.mjs docker <args...>` | Run `docker` inside the VM (passes TTY, stdin, and `$HOME`-relative `cwd`) |
+| `node ./docker-vm.mjs stop`             | Gracefully stop Docker, unmount the data disk, and shut down the VM        |
+| `node ./docker-vm.mjs delete [-f]`      | Stop the VM if running and delete all state in `~/.unkernel-docker`        |
+
+### Examples
+
+Open a shell in the VM:
+
+```sh
+node ./docker-vm.mjs exec
+```
+
+Run a command in the VM:
+
+```sh
+node ./docker-vm.mjs exec uname -a
+```
+
+Run `docker` via the built-in wrapper (useful if you don't have the `docker` CLI installed on Termux):
+
+```sh
+node ./docker-vm.mjs docker run --name some-nginx -it --rm -p 8080:80 nginx
+```
+
+Remove the VM and all persisted Docker data (skip prompt with `-f` / `--force`):
+
+```sh
+node ./docker-vm.mjs delete
+```
+
+## State & Logs
+
+All VM state lives in `~/.unkernel-docker/`:
+
+- `docker-data.img` — 16 GB sparse ext4 persistent disk
+- `docker.sock` — Host-side Docker Unix socket
+- `ctl.sock` — Control socket for CLI commands
+- `vm.pid` — Background daemon PID
+- `vm.log` — Daemon and boot logs (check here if startup fails)
