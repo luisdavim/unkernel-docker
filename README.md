@@ -19,7 +19,7 @@ The idea is to provide a similar UX to [lima](github.com/lima-vm/lima) and [coli
 ## Prerequisites
 
 - **Node.js `>= 24`** (required by `unkernel`)
-- **`e2fsprogs`** (for `mkfs.ext4`)
+- **`e2fsprogs`** (for `mkfs.ext4` and `e2fsck`)
 
 On Termux:
 
@@ -41,7 +41,7 @@ Start the VM in the background:
 node ./docker-vm.mjs start
 ```
 
-> **Note:** The first boot is expected to be slower (a few minutes) because it downloads the Debian image (cached in `~/.cache/unkernel`), formats the sparse disk image, and installs `socat` and Docker inside the VM. After that, subsequent boots restore from the persistent disk snapshot and are fast.
+> **Note:** The first boot is expected to be slower (a few minutes) because it downloads the Debian image (cached in `~/.cache/unkernel`), formats and checks the sparse disk image, and installs Docker and `socat` inside the VM. Subsequent boots start Docker from the persisted package state.
 
 Once healthy, connect your native `docker` CLI using either the Unix socket or TCP:
 
@@ -107,7 +107,9 @@ node ./docker-vm.mjs delete
 All VM state lives in `~/.unkernel-docker/`:
 
 - `docker-data.img` — 16 GB sparse ext4 persistent disk
-- `docker.sock` — Host-side Docker Unix socket
+- `docker.sock` — Host-side Docker Unix socket (owner-only permissions)
 - `ctl.sock` — Control socket for CLI commands
 - `vm.pid` — Background daemon PID
 - `vm.log` — Daemon and boot logs (check here if startup fails)
+
+The ext4 disk holds Docker data, `/usr`, `/etc`, and apt/dpkg state. Docker's runtime socket is recreated on each boot, and the filesystem is checked before mounting.

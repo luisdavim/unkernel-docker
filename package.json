@@ -2,13 +2,21 @@
   "name": "unkernel-docker",
   "version": "1.0.0",
   "description": "",
-  "main": "index.js",
+  "main": "docker-vm.mjs",
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
+    "format": "node ./node_modules/prettier/bin/prettier.cjs --write .",
+    "format:check": "node ./node_modules/prettier/bin/prettier.cjs --check .",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "keywords": [],
   "type": "module",
   "dependencies": {
     "unkernel": "^0.2.0-261127-3b71fa5"
+  },
+  "devDependencies": {
+    "prettier": "^3.10.1"
   }
 }

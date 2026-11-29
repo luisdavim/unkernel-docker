@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -13,41 +14,94 @@ import { nodeFs, openDisk } from "unkernel/node";
 
 const HOST_HOME = path.resolve(process.env.HOME || os.homedir());
 const STATE_DIR = path.join(HOST_HOME, ".unkernel-docker");
-const DISK_PATH = path.join(STATE_DIR, "docker-data.img");
-const UNIX_SOCK_PATH = path.join(STATE_DIR, "docker.sock");
-const CTL_SOCK_PATH = path.join(STATE_DIR, "ctl.sock");
-const PID_PATH = path.join(STATE_DIR, "vm.pid");
-const LOG_PATH = path.join(STATE_DIR, "vm.log");
+const PERSISTENT_LAYOUT = Object.freeze({
+  host: Object.freeze({
+    disk: path.join(STATE_DIR, "docker-data.img"),
+    dockerSocket: path.join(STATE_DIR, "docker.sock"),
+    controlSocket: path.join(STATE_DIR, "ctl.sock"),
+    pid: path.join(STATE_DIR, "vm.pid"),
+    log: path.join(STATE_DIR, "vm.log"),
+    lifecycleLock: path.join(STATE_DIR, "lifecycle.lock"),
+    lifecycleRecoveryLock: path.join(STATE_DIR, "lifecycle.lock.recovery"),
+  }),
+  guest: Object.freeze({
+    mountPoint: "/mnt/docker-data",
+    paths: Object.freeze([
+      { guest: "/usr", disk: "state/usr", marker: "usr" },
+      { guest: "/etc", disk: "state/etc", marker: "etc" },
+      {
+        guest: "/var/lib/dpkg",
+        disk: "state/var-lib-dpkg",
+        marker: "var-lib-dpkg",
+      },
+      {
+        guest: "/var/lib/apt",
+        disk: "state/var-lib-apt",
+        marker: "var-lib-apt",
+      },
+      {
+        guest: "/var/cache/apt",
+        disk: "state/var-cache-apt",
+        marker: "var-cache-apt",
+      },
+      {
+        guest: "/var/lib/docker",
+        disk: "state/var-lib-docker",
+        marker: "var-lib-docker",
+      },
+    ]),
+  }),
+});
+const DISK_PATH = PERSISTENT_LAYOUT.host.disk;
+const UNIX_SOCK_PATH = PERSISTENT_LAYOUT.host.dockerSocket;
+const CTL_SOCK_PATH = PERSISTENT_LAYOUT.host.controlSocket;
+const PID_PATH = PERSISTENT_LAYOUT.host.pid;
+const LOG_PATH = PERSISTENT_LAYOUT.host.log;
 const DISK_SIZE_GB = 16;
 const DOCKER_TCP_PORT = 2375;
 const START_TIMEOUT_MS = 5 * 60 * 1000;
+const SHUTDOWN_TIMEOUT_MS = 30 * 1000;
+const GUEST_DOCKER_BIN = "/usr/local/bin/docker";
 
 const FRAME = { DATA: 0, STDERR: 1, RESIZE: 2, EOF: 3, EXIT: 4 };
+
+const guestStateSeed = PERSISTENT_LAYOUT.guest.paths
+  .map(
+    ({ guest, disk, marker }) =>
+      `mkdir -p "$DATA/${disk}" "${guest}"\n` +
+      `if [ ! -e "$DATA/.initialized/${marker}" ]; then\n` +
+      `  echo "Persisting ${guest}..."\n` +
+      `  cp -a "${guest}/." "$DATA/${disk}/"\n` +
+      `  touch "$DATA/.initialized/${marker}"\n` +
+      "fi",
+  )
+  .join("\n");
+const guestStateMounts = PERSISTENT_LAYOUT.guest.paths
+  .map(
+    ({ guest, disk }) =>
+      `mountpoint -q "${guest}" || mount --bind "$DATA/${disk}" "${guest}"`,
+  )
+  .join("\n");
 
 const GUEST_BOOTSTRAP_SCRIPT = [
   "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
   "set -e",
   "DATA_DEV=$(blkid -L unkernel-data 2>/dev/null || echo /dev/wdb)",
-  "mkdir -p /mnt/docker-data /var/lib/docker",
-  'mountpoint -q /mnt/docker-data || mount "$DATA_DEV" /mnt/docker-data',
-  "mkdir -p /mnt/docker-data/var-lib-docker",
-  "mountpoint -q /var/lib/docker || mount --bind /mnt/docker-data/var-lib-docker /var/lib/docker",
-  'SNAP="/mnt/docker-data/docker-installed.tar"',
-  'if [ -s "$SNAP" ] && tar -xf "$SNAP" -C / 2>/dev/null && [ -x /usr/bin/socat ] && [ -x /usr/local/bin/docker ]; then',
-  "  echo 'Restored Docker & socat from persistent disk.'",
-  "  groupadd -f docker || true",
-  "  chmod +x /usr/local/bin/* /usr/local/libexec/* 2>/dev/null || true",
-  "else",
-  "  echo 'First boot: installing Docker & socat (this may take a few minutes)...'",
-  "  apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y socat",
-  "  /usr/local/bin/docker version",
-  "  service docker stop >/dev/null 2>&1 || true",
-  '  (dpkg -L docker.io docker-cli containerd crun runc socat libwrap0 libyajl2 libseccomp2 2>/dev/null; find /etc/docker /usr/local/bin /usr/local/libexec /var/lib/dpkg -maxdepth 4 2>/dev/null) | sort -u | tar --no-recursion -cf "$SNAP.tmp" -T - 2>/dev/null || true',
-  '  mv "$SNAP.tmp" "$SNAP"',
+  `DATA="${PERSISTENT_LAYOUT.guest.mountPoint}"`,
+  'mkdir -p "$DATA"',
+  'mountpoint -q "$DATA" || mount "$DATA_DEV" "$DATA"',
+  'mkdir -p "$DATA/.initialized"',
+  guestStateSeed,
+  guestStateMounts,
+  'if [ ! -e "$DATA/.provisioned" ]; then',
+  "  echo 'First boot: installing socat...'",
+  "  apt-get update",
+  "  DEBIAN_FRONTEND=noninteractive apt-get install -y socat",
+  `  test -x "${GUEST_DOCKER_BIN}"`,
+  '  touch "$DATA/.provisioned"',
   "fi",
-  "rm -rf /var/lib/docker/runtimes /var/lib/docker/tmp* /var/run/docker.pid",
-  "service docker start >/dev/null 2>&1 || /usr/local/bin/docker version",
-  "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -S /var/run/docker.sock ] && break; sleep 0.5; done",
+  "echo 'Starting Docker...'",
+  `"${GUEST_DOCKER_BIN}" info`,
   "test -S /var/run/docker.sock",
 ].join("\n");
 
@@ -114,6 +168,203 @@ function isPidAlive(pid) {
   }
 }
 
+function isDaemonProcess(pid) {
+  if (!isPidAlive(pid)) return false;
+  try {
+    const args = fs
+      .readFileSync("/proc/" + pid + "/cmdline", "utf8")
+      .split("\0");
+    const scriptName = path.basename(process.argv[1] || "docker-vm.mjs");
+    return (
+      args.includes("_daemon") &&
+      args.some((arg) => path.basename(arg) === scriptName)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function processIdentity(pid) {
+  try {
+    const stat = fs.readFileSync("/proc/" + pid + "/stat", "utf8");
+    const fields = stat
+      .slice(stat.lastIndexOf(")") + 2)
+      .trim()
+      .split(/\s+/);
+    if (!fields[0] || !fields[19] || fields[0] === "Z" || fields[0] === "X") {
+      return null;
+    }
+    const args = fs
+      .readFileSync("/proc/" + pid + "/cmdline", "utf8")
+      .split("\0");
+    const scriptIndex = args.findIndex(
+      (arg) => path.basename(arg) === "docker-vm.mjs",
+    );
+    return {
+      startTime: fields[19],
+      script: args[scriptIndex],
+      command: args[scriptIndex + 1],
+    };
+  } catch (err) {
+    if (err?.code === "ENOENT" || err?.code === "ESRCH") return null;
+    return undefined;
+  }
+}
+
+function lifecycleOwnerState(owner) {
+  if (
+    !owner ||
+    !Number.isInteger(owner.pid) ||
+    typeof owner.token !== "string" ||
+    typeof owner.startTime !== "string" ||
+    typeof owner.script !== "string" ||
+    typeof owner.command !== "string"
+  ) {
+    return "unknown";
+  }
+  const identity = processIdentity(owner.pid);
+  if (identity === undefined) return "unknown";
+  if (!identity) return "stale";
+  return identity.startTime === owner.startTime &&
+    identity.script === owner.script &&
+    identity.command === owner.command
+    ? "live"
+    : "stale";
+}
+
+function readLifecycleOwner(lockPath) {
+  try {
+    return JSON.parse(fs.readFileSync(lockPath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function createLifecycleOwner() {
+  const identity = processIdentity(process.pid);
+  if (!identity?.script || !identity.command) {
+    throw new Error("Could not verify this process for lifecycle locking.");
+  }
+  return {
+    pid: process.pid,
+    token: randomUUID(),
+    startTime: identity.startTime,
+    script: identity.script,
+    command: identity.command,
+  };
+}
+
+function recoverStaleLifecycleLock(observedOwner) {
+  const recoveryPath = PERSISTENT_LAYOUT.host.lifecycleRecoveryLock;
+  let recoveryFd;
+  const recoveryOwner = createLifecycleOwner();
+  try {
+    recoveryFd = fs.openSync(recoveryPath, "wx", 0o600);
+    fs.writeFileSync(recoveryFd, JSON.stringify(recoveryOwner));
+  } catch (err) {
+    if (recoveryFd !== undefined) {
+      fs.closeSync(recoveryFd);
+      fs.rmSync(recoveryPath, { force: true });
+    }
+    if (err?.code !== "EEXIST") throw err;
+    const owner = readLifecycleOwner(recoveryPath);
+    const state = lifecycleOwnerState(owner);
+    if (state === "stale") {
+      throw new Error(
+        "A stale lifecycle recovery lock exists at " +
+          recoveryPath +
+          "; remove it before retrying.",
+      );
+    }
+    throw new Error("Lifecycle lock recovery is already in progress.");
+  }
+
+  try {
+    const currentOwner = readLifecycleOwner(
+      PERSISTENT_LAYOUT.host.lifecycleLock,
+    );
+    if (currentOwner?.token !== observedOwner.token) return;
+    const state = lifecycleOwnerState(currentOwner);
+    if (state === "stale") {
+      fs.rmSync(PERSISTENT_LAYOUT.host.lifecycleLock);
+      return;
+    }
+    if (state === "unknown") {
+      throw new Error(
+        "The lifecycle lock owner cannot be verified; remove the lock manually if stale.",
+      );
+    }
+  } finally {
+    fs.closeSync(recoveryFd);
+    const currentRecoveryOwner = readLifecycleOwner(recoveryPath);
+    if (currentRecoveryOwner?.token === recoveryOwner.token) {
+      fs.rmSync(recoveryPath, { force: true });
+    }
+  }
+}
+
+async function withLifecycleLock(action) {
+  fs.mkdirSync(STATE_DIR, { recursive: true });
+  const lockPath = PERSISTENT_LAYOUT.host.lifecycleLock;
+  const recoveryPath = PERSISTENT_LAYOUT.host.lifecycleRecoveryLock;
+  const owner = createLifecycleOwner();
+  let fd;
+
+  if (fs.existsSync(recoveryPath)) {
+    const recoveryOwner = readLifecycleOwner(recoveryPath);
+    if (lifecycleOwnerState(recoveryOwner) === "stale") {
+      throw new Error(
+        "A stale lifecycle recovery lock exists at " +
+          recoveryPath +
+          "; remove it before retrying.",
+      );
+    }
+    throw new Error("Lifecycle lock recovery is already in progress.");
+  }
+
+  try {
+    fd = fs.openSync(lockPath, "wx", 0o600);
+    fs.writeFileSync(fd, JSON.stringify(owner));
+  } catch (err) {
+    if (fd !== undefined) {
+      fs.closeSync(fd);
+      fs.rmSync(lockPath, { force: true });
+    }
+    if (err?.code !== "EEXIST") throw err;
+    const currentOwner = readLifecycleOwner(lockPath);
+    const state = lifecycleOwnerState(currentOwner);
+    if (state === "live") {
+      throw new Error(
+        "Another start, stop, or delete operation is in progress (PID " +
+          currentOwner.pid +
+          ").",
+      );
+    }
+    if (state === "unknown") {
+      throw new Error(
+        "The lifecycle lock owner cannot be verified; remove the lock manually if stale.",
+      );
+    }
+    recoverStaleLifecycleLock(currentOwner);
+    return withLifecycleLock(action);
+  }
+
+  if (fs.existsSync(recoveryPath)) {
+    fs.closeSync(fd);
+    const currentOwner = readLifecycleOwner(lockPath);
+    if (currentOwner?.token === owner.token) fs.rmSync(lockPath);
+    throw new Error("Lifecycle lock recovery is in progress; retry shortly.");
+  }
+
+  try {
+    await action();
+  } finally {
+    fs.closeSync(fd);
+    const currentOwner = readLifecycleOwner(lockPath);
+    if (currentOwner?.token === owner.token) fs.rmSync(lockPath);
+  }
+}
+
 function cleanupStateFiles() {
   for (const p of [UNIX_SOCK_PATH, CTL_SOCK_PATH, PID_PATH]) {
     fs.rmSync(p, { force: true });
@@ -152,10 +403,33 @@ function listenOnTarget(target, label, onConnection) {
   return server;
 }
 
+function waitForListening(server) {
+  if (server.listening) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const onListening = () => {
+      server.off("error", onError);
+      resolve();
+    };
+    const onError = (err) => {
+      server.off("listening", onListening);
+      reject(err);
+    };
+    server.once("listening", onListening);
+    server.once("error", onError);
+  });
+}
+
 function createForwarder(vm, target, guestPort) {
   return listenOnTarget(target, "Forwarder", async (clientSocket) => {
+    const onEarlyErr = () => clientSocket.destroy();
+    clientSocket.on("error", onEarlyErr);
     try {
       const guestSock = await vm.connect(guestPort);
+      clientSocket.off("error", onEarlyErr);
+      if (clientSocket.destroyed) {
+        guestSock.close?.().catch(() => {});
+        return;
+      }
       pipeline(clientSocket, Writable.fromWeb(guestSock.writable)).catch(
         () => {},
       );
@@ -174,11 +448,13 @@ function parseChunkedBody(buf, start) {
   while (pos < buf.length) {
     const lineEnd = buf.indexOf("\r\n", pos);
     if (lineEnd === -1) return null;
-    const sz = parseInt(
-      buf.subarray(pos, lineEnd).toString("ascii").split(";")[0],
-      16,
-    );
-    if (Number.isNaN(sz)) return null;
+    const hex = buf
+      .subarray(pos, lineEnd)
+      .toString("ascii")
+      .split(";")[0]
+      .trim();
+    if (!/^[0-9a-fA-F]+$/.test(hex)) return null;
+    const sz = parseInt(hex, 16);
     if (sz === 0) {
       if (buf.subarray(lineEnd + 2, lineEnd + 4).toString("ascii") === "\r\n") {
         return { body: Buffer.concat(parts), extra: buf.subarray(lineEnd + 4) };
@@ -203,7 +479,7 @@ function rewriteDockerRequest(reqBuf) {
   const headStr = reqBuf.subarray(0, hdrEnd).toString("latin1");
   const isUpgrade = /Upgrade:/i.test(headStr);
 
-  if (!headStr.includes("/containers/create")) {
+  if (!/^POST\s+\S*\/containers\/create(?:\?|\s)/i.test(headStr)) {
     const head = isUpgrade
       ? headStr
       : headStr.replace(/\r\nConnection:[^\r\n]*/gi, "") +
@@ -259,8 +535,15 @@ function rewriteDockerRequest(reqBuf) {
 function createDockerProxy(vm, target) {
   return listenOnTarget(target, "Docker proxy", async (clientSocket) => {
     clientSocket.pause();
+    const onEarlyErr = () => clientSocket.destroy();
+    clientSocket.on("error", onEarlyErr);
     try {
       const guestSock = await vm.connect(DOCKER_TCP_PORT);
+      clientSocket.off("error", onEarlyErr);
+      if (clientSocket.destroyed) {
+        guestSock.close?.().catch(() => {});
+        return;
+      }
       const guestReadable = Readable.fromWeb(guestSock.readable);
       const guestWritable = Writable.fromWeb(guestSock.writable);
       let reqBuf = Buffer.alloc(0);
@@ -311,6 +594,25 @@ function ensureDiskImage(setStage) {
       );
     }
     throw err;
+  }
+}
+
+function checkDiskImage(setStage) {
+  setStage("Checking persistent disk filesystem...");
+  const result = spawnSync("e2fsck", ["-p", DISK_PATH], {
+    stdio: "inherit",
+    timeout: 120000,
+  });
+  if (result.error?.code === "ENOENT") {
+    throw new Error(
+      "e2fsck not found. Install e2fsprogs (e.g. pkg install -y e2fsprogs).",
+    );
+  }
+  if (result.error) throw result.error;
+  if (result.status !== 0 && result.status !== 1) {
+    throw new Error(
+      "e2fsck failed with exit code " + String(result.status ?? result.signal),
+    );
   }
 }
 
@@ -449,6 +751,7 @@ function createPortSyncer(vm) {
   const guestSocats = new Map(); // hostPort -> guest socat proc
   let timer = null;
   let stopped = false;
+  let lastSyncError = "";
 
   async function sync() {
     if (stopped) return;
@@ -491,12 +794,14 @@ function createPortSyncer(vm) {
       const tcpRes = await vm.exec("/bin/sh", ["-c", GUEST_PORTS_CMD], {
         user: "root",
       });
+      if (stopped) return;
       for (const line of (tcpRes?.stdout || "").split(/\r?\n/)) {
         const port = Number(line.trim());
         if (port >= 1024 && port !== DOCKER_TCP_PORT) neededPorts.add(port);
       }
 
       for (const [hostPort, containerPort] of neededBridges.entries()) {
+        if (stopped) return;
         if (!guestSocats.has(hostPort)) {
           const sp = await vm.spawn(
             "/usr/bin/socat",
@@ -506,7 +811,17 @@ function createPortSyncer(vm) {
             ],
             { pty: false, user: "root" },
           );
+          if (stopped) {
+            sp.close?.().catch(() => {});
+            return;
+          }
           guestSocats.set(hostPort, sp);
+          sp.ended
+            ?.then(() => {
+              if (guestSocats.get(hostPort) === sp)
+                guestSocats.delete(hostPort);
+            })
+            .catch(() => {});
         }
       }
       for (const [hostPort, sp] of guestSocats.entries()) {
@@ -517,9 +832,14 @@ function createPortSyncer(vm) {
       }
 
       for (const port of neededPorts) {
+        if (stopped) return;
         if (!activeForwards.has(port)) {
-          activeForwards.set(port, createForwarder(vm, port, port));
-          logDaemon("[+] Auto-forwarded port 127.0.0.1:" + port);
+          const srv = createForwarder(vm, port, port);
+          activeForwards.set(port, srv);
+          srv.once("listening", () =>
+            logDaemon("[+] Auto-forwarded port 127.0.0.1:" + port),
+          );
+          srv.once("error", () => activeForwards.delete(port));
         }
       }
       for (const [port, srv] of activeForwards.entries()) {
@@ -529,7 +849,14 @@ function createPortSyncer(vm) {
           logDaemon("[-] Closed port 127.0.0.1:" + port);
         }
       }
-    } catch {}
+      lastSyncError = "";
+    } catch (err) {
+      const message = err?.message || String(err);
+      if (message !== lastSyncError) {
+        logDaemon("Port synchronization failed: " + message);
+        lastSyncError = message;
+      }
+    }
   }
 
   function schedule() {
@@ -543,6 +870,25 @@ function createPortSyncer(vm) {
   return {
     ports: () => [...activeForwards.keys()],
     async start() {
+      let lastError = "connection refused";
+      for (let attempt = 0; attempt < 50; attempt++) {
+        try {
+          const res = await vm.fetch(
+            "http://localhost:" + DOCKER_TCP_PORT + "/_ping",
+          );
+          if (res.ok) {
+            lastError = "";
+            break;
+          }
+          lastError = "HTTP " + res.status;
+        } catch (err) {
+          lastError = err?.message || String(err);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      if (lastError) {
+        throw new Error("Docker API did not become ready: " + lastError);
+      }
       await sync();
       schedule();
     },
@@ -576,38 +922,79 @@ async function runDaemon() {
     logDaemon(next);
   };
 
-  async function shutdown(reason = "unknown") {
+  async function shutdown(reason = "unknown", exitCode = 0) {
     if (shuttingDown) return;
     shuttingDown = true;
     status = "Stopping";
     logDaemon("Stopping VM (" + reason + ")...");
     portSyncer?.stop();
-    ctlServer.close();
+    try {
+      ctlServer.close();
+    } catch {}
     dockerUnixForwarder?.close();
     dockerTcpForwarder?.close();
     socatProc?.close?.().catch(() => {});
     setTimeout(() => {
       logDaemon("Shutdown timed out, forcing exit.");
       cleanupStateFiles();
-      process.exit(0);
-    }, 10000).unref();
+      process.exit(exitCode);
+    }, SHUTDOWN_TIMEOUT_MS).unref();
     if (vm) {
       try {
-        await vm.exec(
+        const result = await vm.exec(
           "/bin/sh",
           [
             "-c",
-            "service docker stop >/dev/null 2>&1 || true; sync && umount /var/lib/docker || true; umount /mnt/docker-data || true",
+            [
+              "failed=0",
+              "if ! service docker stop; then echo 'Docker service stop failed' >&2; failed=1; fi",
+              "attempts=0",
+              "until sync; do",
+              "  attempts=$((attempts + 1))",
+              '  if [ "$attempts" -ge 5 ]; then echo "sync failed" >&2; failed=1; break; fi',
+              "  sleep 1",
+              "done",
+              "for mount in /var/lib/docker /var/cache/apt /var/lib/apt /var/lib/dpkg /etc /mnt/docker-data; do",
+              "  attempts=0",
+              '  while mountpoint -q "$mount"; do',
+              '    if umount "$mount"; then break; fi',
+              "    attempts=$((attempts + 1))",
+              '    if [ "$attempts" -ge 3 ]; then echo "Unable to unmount $mount" >&2; failed=1; break; fi',
+              "    sleep 1",
+              "  done",
+              "done",
+              'exit "$failed"',
+            ].join("\n"),
           ],
           { user: "root" },
         );
+        if (result.exitCode !== 0) {
+          logDaemon(
+            "Guest shutdown cleanup failed: " +
+              (result.stderr || "exit " + result.exitCode),
+          );
+          exitCode = 1;
+        }
+      } catch (err) {
+        logDaemon("Guest shutdown cleanup failed: " + (err?.message || err));
+        exitCode = 1;
+      }
+      try {
         await vm.sync?.();
+      } catch (err) {
+        logDaemon("VM disk sync failed: " + (err?.message || err));
+        exitCode = 1;
+      }
+      try {
         await vm.stop?.();
-      } catch {}
+      } catch (err) {
+        logDaemon("VM stop failed: " + (err?.message || err));
+        exitCode = 1;
+      }
     }
     logDaemon("VM stopped.");
     cleanupStateFiles();
-    process.exit(0);
+    process.exit(exitCode);
   }
 
   fs.rmSync(CTL_SOCK_PATH, { force: true });
@@ -636,59 +1023,78 @@ async function runDaemon() {
   ctlServer.on("upgrade", (req, socket, head) =>
     handleExecUpgrade(() => ({ vm, status, stage }), req, socket, head),
   );
+  ctlServer.on("error", (err) =>
+    logDaemon("Control socket error: " + err.message),
+  );
   ctlServer.listen(CTL_SOCK_PATH);
   process.on("SIGINT", () => shutdown("SIGINT"));
   process.on("SIGTERM", () => shutdown("SIGTERM"));
 
-  ensureDiskImage(setStage);
+  try {
+    await waitForListening(ctlServer);
+    fs.chmodSync(CTL_SOCK_PATH, 0o600);
+    ensureDiskImage(setStage);
+    checkDiskImage(setStage);
 
-  let downloadLogged = false;
-  const distro = await fetchDistro("debian", {
-    onProgress(p) {
-      if (p.stage === "download" && !downloadLogged) {
-        downloadLogged = true;
-        setStage("Downloading Debian image (" + p.file + ")...");
-      }
-    },
-  });
+    let downloadLogged = false;
+    const distro = await fetchDistro("debian", {
+      onProgress(p) {
+        if (p.stage === "download" && !downloadLogged) {
+          downloadLogged = true;
+          setStage("Downloading Debian image (" + p.file + ")...");
+        }
+      },
+    });
 
-  setStage("Booting Debian VM...");
-  vm = await createKernel({
-    distro,
-    net: directBackend(),
-    disks: [await openDisk(DISK_PATH)],
-    memoryMiB: 2048,
-  });
+    setStage("Booting Debian VM...");
+    vm = await createKernel({
+      distro,
+      net: directBackend(),
+      disks: [await openDisk(DISK_PATH)],
+      memoryMiB: 2048,
+    });
 
-  vm.exited.then((res) => {
-    shutdown("VM exited: " + res.reason + ", code " + res.code);
-  });
+    vm.exited.then((res) => {
+      shutdown(
+        "VM exited: " + res.reason + ", code " + res.code,
+        res.code ? 1 : 0,
+      );
+    });
 
-  setStage("Preparing Docker & socat in guest...");
-  await runGuestScript(vm, "/bin/sh", ["-c", GUEST_BOOTSTRAP_SCRIPT]);
+    setStage("Preparing Docker & socat in guest...");
+    await runGuestScript(vm, "/bin/sh", ["-c", GUEST_BOOTSTRAP_SCRIPT]);
 
-  setStage("Mounting " + HOST_HOME + " into VM...");
-  await vm.exec("/bin/mkdir", ["-p", HOST_HOME], { user: "root" });
-  await vm.mount(HOST_HOME, nodeFs(HOST_HOME));
+    setStage("Mounting " + HOST_HOME + " into VM...");
+    await vm.exec("/bin/mkdir", ["-p", HOST_HOME], { user: "root" });
+    await vm.mount(HOST_HOME, nodeFs(HOST_HOME));
 
-  socatProc = await vm.spawn(
-    "/usr/bin/socat",
-    [
-      "TCP-LISTEN:" + DOCKER_TCP_PORT + ",bind=127.0.0.1,fork,reuseaddr",
-      "UNIX-CONNECT:/var/run/docker.sock",
-    ],
-    { pty: false, user: "root" },
-  );
+    socatProc = await vm.spawn(
+      "/usr/bin/socat",
+      [
+        "TCP-LISTEN:" + DOCKER_TCP_PORT + ",bind=127.0.0.1,fork,reuseaddr",
+        "UNIX-CONNECT:/var/run/docker.sock",
+      ],
+      { pty: false, user: "root" },
+    );
 
-  dockerUnixForwarder = createDockerProxy(vm, UNIX_SOCK_PATH);
-  dockerTcpForwarder = createDockerProxy(vm, DOCKER_TCP_PORT);
+    dockerUnixForwarder = createDockerProxy(vm, UNIX_SOCK_PATH);
+    dockerTcpForwarder = createDockerProxy(vm, DOCKER_TCP_PORT);
+    await Promise.all([
+      waitForListening(dockerUnixForwarder),
+      waitForListening(dockerTcpForwarder),
+    ]);
+    fs.chmodSync(UNIX_SOCK_PATH, 0o600);
 
-  portSyncer = createPortSyncer(vm);
-  await portSyncer.start();
+    portSyncer = createPortSyncer(vm);
+    await portSyncer.start();
 
-  status = "Healthy";
-  stage = "Ready";
-  logDaemon("VM is Healthy and running in background!");
+    status = "Healthy";
+    stage = "Ready";
+    logDaemon("VM is Healthy and running in background!");
+  } catch (err) {
+    logDaemon("Startup failed: " + (err?.message || err));
+    await shutdown("startup failed", 1);
+  }
 }
 
 // ============================================================================
@@ -716,7 +1122,8 @@ async function getDaemonStatus() {
 }
 
 async function stopVm({ quiet = false } = {}) {
-  const pid = readPid();
+  const daemonStatus = await getDaemonStatus();
+  const pid = daemonStatus?.pid ?? readPid();
   let stoppedViaCtl = false;
 
   try {
@@ -727,7 +1134,7 @@ async function stopVm({ quiet = false } = {}) {
     stoppedViaCtl = true;
   } catch {}
 
-  if (pid && isPidAlive(pid)) {
+  if (pid && isDaemonProcess(pid)) {
     if (!stoppedViaCtl && !quiet) {
       console.log("Stopping VM process (PID " + pid + ")...");
     }
@@ -737,16 +1144,24 @@ async function stopVm({ quiet = false } = {}) {
         process.kill(pid, "SIGTERM");
       } catch {}
     }
-    const deadline = Date.now() + 10000;
-    while (isPidAlive(pid) && Date.now() < deadline) {
+    const deadline = Date.now() + SHUTDOWN_TIMEOUT_MS + 5000;
+    while (isDaemonProcess(pid) && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 200));
     }
-    if (isPidAlive(pid)) {
+    if (isDaemonProcess(pid)) {
       appendLog("[cli] sending SIGKILL to PID " + pid);
       try {
         process.kill(pid, "SIGKILL");
       } catch {}
-      await new Promise((r) => setTimeout(r, 200));
+      const killDeadline = Date.now() + 2000;
+      while (isDaemonProcess(pid) && Date.now() < killDeadline) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    }
+    if (isDaemonProcess(pid)) {
+      throw new Error(
+        "VM daemon is still running; refusing to remove its state files.",
+      );
     }
   } else if (!stoppedViaCtl && !quiet) {
     console.log("VM is not running.");
@@ -754,7 +1169,7 @@ async function stopVm({ quiet = false } = {}) {
 
   cleanupStateFiles();
   try {
-    execFileSync("termux-wake-unlock");
+    execFileSync("termux-wake-unlock", [], { stdio: "ignore", timeout: 3000 });
   } catch {}
 }
 
@@ -860,10 +1275,11 @@ function confirm(promptText) {
       input: process.stdin,
       output: process.stdout,
     });
+    rl.once("close", () => resolve(false));
     rl.question(promptText, (answer) => {
-      rl.close();
       const v = answer.trim().toLowerCase();
       resolve(v === "y" || v === "yes");
+      rl.close();
     });
   });
 }
@@ -876,18 +1292,23 @@ async function cmdStart(scriptPath) {
     console.log(" export DOCKER_HOST=unix://" + UNIX_SOCK_PATH);
     return;
   }
+  if (existing?.status === "Stopping") {
+    console.error("VM is currently stopping. Please try again in a moment.");
+    process.exitCode = 1;
+    return;
+  }
 
   let daemonExited = null;
   const existingPid = readPid();
   let targetPid =
-    existing?.pid ?? (isPidAlive(existingPid) ? existingPid : null);
+    existing?.pid ?? (isDaemonProcess(existingPid) ? existingPid : null);
   if (!existing && !targetPid) {
     cleanupStateFiles();
     const created = !fs.existsSync(STATE_DIR);
     fs.mkdirSync(STATE_DIR, { recursive: true });
     if (created) appendLog("[cli] start");
     try {
-      execFileSync("termux-wake-lock");
+      execFileSync("termux-wake-lock", [], { stdio: "ignore", timeout: 3000 });
     } catch {}
     const logFd = fs.openSync(LOG_PATH, "a");
     const child = spawn(process.execPath, [scriptPath, "_daemon"], {
@@ -919,7 +1340,8 @@ async function cmdStart(scriptPath) {
           .join("\n");
         if (tail) console.error(tail);
       } catch {}
-      process.exit(1);
+      process.exitCode = 1;
+      return;
     }
 
     const st = await getDaemonStatus();
@@ -936,7 +1358,7 @@ async function cmdStart(scriptPath) {
     }
   }
   console.error("\nTimed out waiting for VM. Check logs: " + LOG_PATH);
-  process.exit(1);
+  process.exitCode = 1;
 }
 
 async function cmdStatus() {
@@ -946,8 +1368,8 @@ async function cmdStatus() {
     return;
   }
   const pid = readPid();
-  if (isPidAlive(pid)) {
-    console.log(JSON.stringify({ status: "Starting", pid }));
+  if (isDaemonProcess(pid)) {
+    console.log(JSON.stringify({ status: "Unresponsive", pid }));
   } else {
     cleanupStateFiles();
     console.log('{"status":"Stopped"}');
@@ -964,7 +1386,8 @@ async function cmdDelete(args) {
     );
     if (!ok) {
       console.log("Deletion cancelled.");
-      process.exit(1);
+      process.exitCode = 1;
+      return;
     }
   }
   await stopVm({ quiet: true });
@@ -974,8 +1397,7 @@ async function cmdDelete(args) {
 
 async function cmdExec(scriptPath, file, args) {
   try {
-    const code = await runRemoteExec(file, args);
-    process.exit(code);
+    process.exitCode = await runRemoteExec(file, args);
   } catch (err) {
     if (err?.code === "ENOENT" || err?.code === "ECONNREFUSED") {
       console.error(
@@ -1000,22 +1422,22 @@ async function main() {
       await runDaemon();
       break;
     case "start":
-      await cmdStart(scriptPath);
+      await withLifecycleLock(() => cmdStart(scriptPath));
       break;
     case "stop":
-      await stopVm();
+      await withLifecycleLock(() => stopVm());
       break;
     case "status":
       await cmdStatus();
       break;
     case "delete":
-      await cmdDelete(restArgs);
+      await withLifecycleLock(() => cmdDelete(restArgs));
       break;
     case "exec":
       await cmdExec(scriptPath, restArgs[0], restArgs.slice(1));
       break;
     case "docker":
-      await cmdExec(scriptPath, "/usr/local/bin/docker", restArgs);
+      await cmdExec(scriptPath, GUEST_DOCKER_BIN, restArgs);
       break;
     default:
       console.log(
@@ -1024,4 +1446,7 @@ async function main() {
   }
 }
 
-await main();
+await main().catch((err) => {
+  console.error(err?.message || err);
+  process.exitCode = 1;
+});
