@@ -394,7 +394,8 @@ function toGuestCwd(hostCwd) {
 // ============================================================================
 function listenOnTarget(target, label, onConnection) {
   if (typeof target === "string") fs.rmSync(target, { force: true });
-  const server = net.createServer(onConnection);
+  // Keep the response side writable when a client half-closes its request.
+  const server = net.createServer({ allowHalfOpen: true }, onConnection);
   server.on("error", (err) => {
     console.error("[!] " + label + " error on " + target + ": " + err.message);
   });
@@ -430,12 +431,17 @@ function createForwarder(vm, target, guestPort) {
         guestSock.close?.().catch(() => {});
         return;
       }
-      pipeline(clientSocket, Writable.fromWeb(guestSock.writable)).catch(
-        () => {},
-      );
-      pipeline(Readable.fromWeb(guestSock.readable), clientSocket).catch(
-        () => {},
-      );
+      const guestReadable = Readable.fromWeb(guestSock.readable);
+      const guestWritable = Writable.fromWeb(guestSock.writable);
+      clientSocket.on("error", () => guestWritable.destroy());
+      guestReadable.on("error", () => clientSocket.destroy());
+      guestWritable.on("error", () => clientSocket.destroy());
+      clientSocket.on("close", () => {
+        guestReadable.destroy();
+        guestWritable.destroy();
+      });
+      guestReadable.pipe(clientSocket);
+      clientSocket.pipe(guestWritable);
     } catch {
       clientSocket.destroy();
     }
@@ -556,13 +562,18 @@ function createDockerProxy(vm, target) {
         clientSocket.off("data", onData);
         clientSocket.pause();
         if (payload.length) guestWritable.write(payload);
-        pipeline(clientSocket, guestWritable).catch(() => {});
+        clientSocket.pipe(guestWritable);
       };
 
       clientSocket.on("data", onData);
-      clientSocket.on("end", () => guestWritable.end());
       clientSocket.on("error", () => guestWritable.destroy());
-      pipeline(guestReadable, clientSocket).catch(() => {});
+      guestReadable.on("error", () => clientSocket.destroy());
+      guestWritable.on("error", () => clientSocket.destroy());
+      clientSocket.on("close", () => {
+        guestReadable.destroy();
+        guestWritable.destroy();
+      });
+      guestReadable.pipe(clientSocket);
       clientSocket.resume();
     } catch {
       clientSocket.destroy();
@@ -690,6 +701,11 @@ async function handleExecUpgrade(getState, req, socket, head) {
     return;
   }
 
+  socket.on("error", (err) => {
+    logDaemon("exec client socket error (" + cmdLabel + "): " + err.message);
+    proc.close?.().catch(() => {});
+    socket.destroy();
+  });
   socket.write(
     "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: unkernel\r\n\r\n",
   );
