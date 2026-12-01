@@ -10,7 +10,7 @@ The idea is to provide a similar UX to [lima](github.com/lima-vm/lima) and [coli
 ## Features
 
 - **No QEMU required**: Boots a Debian VM via WebAssembly (`unkernel`).
-- **Persistent storage**: Stores `/var/lib/docker` and installed runtime packages on a 16 GB sparse ext4 image (`~/.unkernel-docker/docker-data.img`).
+- **Persistent storage**: Stores `/var/lib/docker` and installed runtime packages on a sparse ext4 disk image (`~/.unkernel-docker/docker-data.img`, 16 GB by default).
 - **Consistent path mapping**: Mounts `$HOME` at the exact same path inside the VM so bind mounts and `docker` commands work seamlessly from your working directory.
 - **Automatic port forwarding**: Discovers container `PortBindings` and guest listening TCP ports (`>= 1024`) and forwards them to `127.0.0.1` on Termux.
 - **Transparent `-p` support**: Proxies both the Unix socket and TCP API, rewriting `default`/`bridge` `NetworkMode` to `host` on container creation so `-p HOST:CONTAINER` works even from the native Termux `docker` CLI.
@@ -68,13 +68,23 @@ Exposed ports (`>= 1024`) are automatically forwarded to `127.0.0.1:<port>` on t
 
 | Command                                 | Description                                                                |
 | --------------------------------------- | -------------------------------------------------------------------------- |
-| `node ./docker-vm.mjs start`            | Start the VM daemon in the background and wait until healthy               |
+| `node ./docker-vm.mjs start [options]`  | Start the VM daemon in the background and wait until healthy               |
 | `node ./docker-vm.mjs status`           | Show VM status, stage, PID, and forwarded ports as JSON                    |
 | `node ./docker-vm.mjs exec`             | Open an interactive root shell inside the VM                               |
 | `node ./docker-vm.mjs exec <cmd...>`    | Run a command inside the VM                                                |
 | `node ./docker-vm.mjs docker <args...>` | Run `docker` inside the VM (passes TTY, stdin, and `$HOME`-relative `cwd`) |
 | `node ./docker-vm.mjs stop`             | Gracefully stop Docker, unmount the data disk, and shut down the VM        |
 | `node ./docker-vm.mjs delete [-f]`      | Stop the VM if running and delete all state in `~/.unkernel-docker`        |
+
+`start` accepts `--cpus <count>` to set guest CPUs (default: `4`),
+`--memory <MiB>` to set guest memory (default: `4096` MiB), and
+`--disk <GB>` to set the persistent disk size (default: `16` GB). For example:
+
+```sh
+node ./docker-vm.mjs start --cpus 2 --memory 4096 --disk 32
+```
+
+The disk can be grown but not shrunk. Stop an already running VM before restarting it with different resource limits or disk size.
 
 ### Examples
 
@@ -106,7 +116,7 @@ node ./docker-vm.mjs delete
 
 All VM state lives in `~/.unkernel-docker/`:
 
-- `docker-data.img` — 16 GB sparse ext4 persistent disk
+- `docker-data.img` — sparse ext4 persistent disk (16 GB by default)
 - `docker.sock` — Host-side Docker Unix socket (owner-only permissions)
 - `ctl.sock` — Control socket for CLI commands
 - `vm.pid` — Background daemon PID

@@ -59,6 +59,8 @@ const PID_PATH = PERSISTENT_LAYOUT.host.pid;
 const LOG_PATH = PERSISTENT_LAYOUT.host.log;
 const DISK_SIZE_GB = 16;
 const DOCKER_TCP_PORT = 2375;
+const DEFAULT_CPUS = 4;
+const DEFAULT_MEMORY_MIB = 4096;
 const START_TIMEOUT_MS = 5 * 60 * 1000;
 const SHUTDOWN_TIMEOUT_MS = 30 * 1000;
 const GUEST_DOCKER_BIN = "/usr/local/bin/docker";
@@ -584,14 +586,59 @@ function createDockerProxy(vm, target) {
 // ============================================================================
 // GUEST PROVISIONING, EXEC & PORT SYNC
 // ============================================================================
-function ensureDiskImage(setStage) {
-  if (fs.existsSync(DISK_PATH)) return;
-  setStage("Creating " + DISK_SIZE_GB + "GB sparse persistent disk image...");
+function ensureDiskImage(setStage, diskSizeGB) {
+  if (fs.existsSync(DISK_PATH)) {
+    if (diskSizeGB === 0) return;
+    const currentBytes = fs.statSync(DISK_PATH).size;
+    const targetBytes = diskSizeGB * 1024 * 1024 * 1024;
+    if (targetBytes < currentBytes) {
+      throw new Error(
+        "Cannot shrink the persistent disk from " +
+          Math.round(currentBytes / 1024 / 1024 / 1024) +
+          "GB to " +
+          diskSizeGB +
+          "GB.",
+      );
+    }
+    if (targetBytes === currentBytes) return;
+
+    setStage("Growing persistent disk to " + diskSizeGB + "GB...");
+    const check = spawnSync("e2fsck", ["-f", "-p", DISK_PATH], {
+      stdio: "inherit",
+      timeout: 120000,
+    });
+    if (check.error?.code === "ENOENT") {
+      throw new Error(
+        "e2fsck not found. Install e2fsprogs (e.g. pkg install -y e2fsprogs).",
+      );
+    }
+    if (check.error) throw check.error;
+    if (check.status !== 0 && check.status !== 1) {
+      throw new Error(
+        "e2fsck failed with exit code " + String(check.status ?? check.signal),
+      );
+    }
+    fs.truncateSync(DISK_PATH, targetBytes);
+    try {
+      execFileSync("resize2fs", [DISK_PATH], { stdio: "inherit" });
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        throw new Error(
+          "resize2fs not found. Install e2fsprogs (e.g. pkg install -y e2fsprogs).",
+        );
+      }
+      throw err;
+    }
+    return;
+  }
+
+  const sizeGB = diskSizeGB || DISK_SIZE_GB;
+  setStage("Creating " + sizeGB + "GB sparse persistent disk image...");
   const tmpDisk = DISK_PATH + ".tmp";
   fs.rmSync(tmpDisk, { force: true });
   try {
     const fd = fs.openSync(tmpDisk, "w");
-    fs.ftruncateSync(fd, DISK_SIZE_GB * 1024 * 1024 * 1024);
+    fs.ftruncateSync(fd, sizeGB * 1024 * 1024 * 1024);
     fs.closeSync(fd);
     execFileSync("mkfs.ext4", ["-F", "-L", "unkernel-data", tmpDisk], {
       stdio: "inherit",
@@ -920,7 +967,7 @@ function createPortSyncer(vm) {
 // ============================================================================
 // DAEMON MODE (Background unkernel VM + Docker socket proxy + port forwarder)
 // ============================================================================
-async function runDaemon() {
+async function runDaemon({ cpus, memoryMiB, diskSizeGB }) {
   fs.mkdirSync(STATE_DIR, { recursive: true });
   fs.writeFileSync(PID_PATH, String(process.pid));
 
@@ -1049,7 +1096,7 @@ async function runDaemon() {
   try {
     await waitForListening(ctlServer);
     fs.chmodSync(CTL_SOCK_PATH, 0o600);
-    ensureDiskImage(setStage);
+    ensureDiskImage(setStage, diskSizeGB);
     checkDiskImage(setStage);
 
     let downloadLogged = false;
@@ -1067,7 +1114,8 @@ async function runDaemon() {
       distro,
       net: directBackend(),
       disks: [await openDisk(DISK_PATH)],
-      memoryMiB: 2048,
+      cpus,
+      memoryMiB,
     });
 
     vm.exited.then((res) => {
@@ -1300,7 +1348,37 @@ function confirm(promptText) {
   });
 }
 
-async function cmdStart(scriptPath) {
+function parseStartOptions(args) {
+  const options = {
+    cpus: DEFAULT_CPUS,
+    memoryMiB: DEFAULT_MEMORY_MIB,
+    diskSizeGB: 0,
+  };
+  for (let i = 0; i < args.length; i++) {
+    const match = /^--(cpus|memory|disk|disk-size)(?:=(.*))?$/.exec(args[i]);
+    if (!match) {
+      throw new Error(
+        "Unknown start option: " +
+          args[i] +
+          "\nUsage: start [--cpus <count>] [--memory <MiB>] [--disk <GB>]",
+      );
+    }
+    const value = match[2] ?? args[++i];
+    if (!/^[1-9]\d*$/.test(value || "")) {
+      throw new Error("--" + match[1] + " must be a positive integer");
+    }
+    const number = Number(value);
+    if (!Number.isSafeInteger(number)) {
+      throw new Error("--" + match[1] + " must be a safe integer");
+    }
+    if (match[1] === "cpus") options.cpus = number;
+    else if (match[1] === "memory") options.memoryMiB = number;
+    else options.diskSizeGB = number;
+  }
+  return options;
+}
+
+async function cmdStart(scriptPath, options) {
   appendLog("[cli] start");
   const existing = await getDaemonStatus();
   if (existing?.status === "Healthy") {
@@ -1327,10 +1405,24 @@ async function cmdStart(scriptPath) {
       execFileSync("termux-wake-lock", [], { stdio: "ignore", timeout: 3000 });
     } catch {}
     const logFd = fs.openSync(LOG_PATH, "a");
-    const child = spawn(process.execPath, [scriptPath, "_daemon"], {
-      detached: true,
-      stdio: ["ignore", logFd, logFd],
-    });
+    const child = spawn(
+      process.execPath,
+      [
+        scriptPath,
+        "_daemon",
+        "--cpus",
+        String(options.cpus),
+        "--memory",
+        String(options.memoryMiB),
+        ...(options.diskSizeGB > 0
+          ? ["--disk", String(options.diskSizeGB)]
+          : []),
+      ],
+      {
+        detached: true,
+        stdio: ["ignore", logFd, logFd],
+      },
+    );
     targetPid = child.pid;
     child.on("exit", (code, signal) => {
       daemonExited = { code, signal };
@@ -1435,10 +1527,12 @@ async function main() {
   }
   switch (subcmd) {
     case "_daemon":
-      await runDaemon();
+      await runDaemon(parseStartOptions(restArgs));
       break;
     case "start":
-      await withLifecycleLock(() => cmdStart(scriptPath));
+      await withLifecycleLock(() =>
+        cmdStart(scriptPath, parseStartOptions(restArgs)),
+      );
       break;
     case "stop":
       await withLifecycleLock(() => stopVm());
@@ -1457,7 +1551,7 @@ async function main() {
       break;
     default:
       console.log(
-        "Usage: unkernel-docker <start|stop|status|delete [-f]|exec [cmd ...]|docker ...>",
+        "Usage: unkernel-docker <start [--cpus <count>] [--memory <MiB>] [--disk <GB>]|stop|status|delete [-f]|exec [cmd ...]|docker ...>",
       );
   }
 }
