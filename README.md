@@ -5,7 +5,7 @@ Run Docker in Termux (without root or QEMU) inside an isolated Debian VM powered
 `docker-vm.mjs` manages a background VM, persists Docker images and packages on a sparse ext4 disk image in `~/.unkernel-docker`, mounts your `$HOME` directory at the same path inside the VM, exposes the Docker daemon over both a Unix socket and TCP, and automatically forwards container/guest ports to `127.0.0.1` on the host.
 
 This is similar to https://github.com/luisdavim/termux-qemu-docker but using `unkernel` instead of `QEMU`.
-The idea is to provide a similar UX to [lima](github.com/lima-vm/lima) and [colima](github.com/abiosoft/colima) but with support for Android Termux.
+The idea is to provide a similar UX to [lima](https://github.com/lima-vm/lima) and [colima](https://github.com/abiosoft/colima) but with support for Android Termux.
 
 ## Features
 
@@ -41,7 +41,7 @@ Start the VM in the background:
 node ./docker-vm.mjs start
 ```
 
-> **Note:** The first boot is expected to be slower (a few minutes) because it downloads the Debian image (cached in `~/.cache/unkernel`), formats and checks the sparse disk image, and installs Docker and `socat` inside the VM. Subsequent boots start Docker from the persisted package state.
+> **Note:** The first boot is expected to be slower (a few minutes) because it downloads the Debian image (cached in `~/.cache/unkernel`), formats and checks the sparse disk image, persists the guest system directories, and installs `socat` inside the VM. Subsequent boots restore the persisted state and start Docker.
 
 Once healthy, connect your native `docker` CLI using either the Unix socket or TCP:
 
@@ -145,4 +145,4 @@ All VM state lives in `~/.unkernel-docker/`:
 - `vm.pid` — Background daemon PID
 - `vm.log` — Daemon and boot logs (check here if startup fails)
 
-The ext4 disk holds Docker data, `/usr`, `/etc`, and apt/dpkg state. Docker's runtime socket is recreated on each boot, and the filesystem is checked before mounting.
+The ext4 disk holds Docker data, `/usr`, `/etc`, apt/dpkg state, `/var/cache/apt`, and k3s data under `/var/lib/rancher`. Docker's runtime socket is recreated on each boot, and the filesystem is checked before mounting.

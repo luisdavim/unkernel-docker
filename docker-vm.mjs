@@ -72,8 +72,12 @@ const START_TIMEOUT_MS = 5 * 60 * 1000;
 const SHUTDOWN_TIMEOUT_MS = 30 * 1000;
 const GUEST_DOCKER_BIN = "/usr/local/bin/docker";
 const K3S_VERSION = "v1.37.2+k3s1";
-const K3S_SHA256 = "a779ccf1e5e2e33a62f5a29c2f1c0bbf99431e100579d4c10f0aa0742a6aa84b";
-const K3S_DOWNLOAD_URL = "https://github.com/k3s-io/k3s/releases/download/" + encodeURIComponent(K3S_VERSION) + "/k3s-arm64";
+const K3S_SHA256 =
+  "a779ccf1e5e2e33a62f5a29c2f1c0bbf99431e100579d4c10f0aa0742a6aa84b";
+const K3S_DOWNLOAD_URL =
+  "https://github.com/k3s-io/k3s/releases/download/" +
+  encodeURIComponent(K3S_VERSION) +
+  "/k3s-arm64";
 const K3S_PROCESS_CHECK =
   'ps -eo stat=,comm=,args= | awk \'$1 !~ /^Z/ && ($2 == "k3s-server" || ($2 == "k3s" && $4 == "server")) { found=1 } END { exit !found }\'';
 const K3S_API_CHECK =
@@ -316,8 +320,8 @@ function recoverStaleLifecycleLock(observedOwner) {
     if (state === "stale") {
       throw new Error(
         "A stale lifecycle recovery lock exists at " +
-        recoveryPath +
-        "; remove it before retrying.",
+          recoveryPath +
+          "; remove it before retrying.",
       );
     }
     throw new Error("Lifecycle lock recovery is already in progress.");
@@ -359,8 +363,8 @@ async function withLifecycleLock(action) {
     if (lifecycleOwnerState(recoveryOwner) === "stale") {
       throw new Error(
         "A stale lifecycle recovery lock exists at " +
-        recoveryPath +
-        "; remove it before retrying.",
+          recoveryPath +
+          "; remove it before retrying.",
       );
     }
     throw new Error("Lifecycle lock recovery is already in progress.");
@@ -380,8 +384,8 @@ async function withLifecycleLock(action) {
     if (state === "live") {
       throw new Error(
         "Another start, stop, or delete operation is in progress (PID " +
-        currentOwner.pid +
-        ").",
+          currentOwner.pid +
+          ").",
       );
     }
     if (state === "unknown") {
@@ -419,7 +423,7 @@ function appendLog(line) {
   if (!fs.existsSync(STATE_DIR)) return;
   try {
     fs.appendFileSync(LOG_PATH, new Date().toISOString() + " " + line + "\n");
-  } catch { }
+  } catch {}
 }
 
 function logDaemon(msg) {
@@ -472,7 +476,7 @@ function createForwarder(vm, target, guestPort) {
       const guestSock = await vm.connect(guestPort);
       clientSocket.off("error", onEarlyErr);
       if (clientSocket.destroyed) {
-        guestSock.close?.().catch(() => { });
+        guestSock.close?.().catch(() => {});
         return;
       }
       const guestReadable = Readable.fromWeb(guestSock.readable);
@@ -533,7 +537,7 @@ function rewriteDockerRequest(reqBuf) {
     const head = isUpgrade
       ? headStr
       : headStr.replace(/\r\nConnection:[^\r\n]*/gi, "") +
-      "\r\nConnection: close";
+        "\r\nConnection: close";
     return Buffer.concat([
       Buffer.from(head, "latin1"),
       reqBuf.subarray(hdrEnd),
@@ -564,7 +568,7 @@ function rewriteDockerRequest(reqBuf) {
       json.HostConfig.NetworkMode = "host";
     }
     outBody = Buffer.from(JSON.stringify(json), "utf8");
-  } catch { }
+  } catch {}
 
   const newHead =
     headStr
@@ -591,7 +595,7 @@ function createDockerProxy(vm, target) {
       const guestSock = await vm.connect(DOCKER_TCP_PORT);
       clientSocket.off("error", onEarlyErr);
       if (clientSocket.destroyed) {
-        guestSock.close?.().catch(() => { });
+        guestSock.close?.().catch(() => {});
         return;
       }
       const guestReadable = Readable.fromWeb(guestSock.readable);
@@ -636,10 +640,10 @@ function ensureDiskImage(setStage, diskSizeGB) {
     if (targetBytes < currentBytes) {
       throw new Error(
         "Cannot shrink the persistent disk from " +
-        Math.round(currentBytes / 1024 / 1024 / 1024) +
-        "GB to " +
-        diskSizeGB +
-        "GB.",
+          Math.round(currentBytes / 1024 / 1024 / 1024) +
+          "GB to " +
+          diskSizeGB +
+          "GB.",
       );
     }
     if (targetBytes === currentBytes) return;
@@ -720,7 +724,7 @@ async function runGuestScript(vm, cmd, args) {
   const proc = await vm.spawn(cmd, args, { pty: false, user: "root" });
   const pipeOut = (stream, dest) =>
     stream
-      ? pipeline(Readable.fromWeb(stream), dest, { end: false }).catch(() => { })
+      ? pipeline(Readable.fromWeb(stream), dest, { end: false }).catch(() => {})
       : Promise.resolve();
   const pipes = [
     pipeOut(proc.stdout, process.stdout),
@@ -742,8 +746,8 @@ async function handleExecUpgrade(getState, req, socket, head) {
   if (status !== "Healthy" || !vm) {
     socket.end(
       "HTTP/1.1 503 Service Unavailable\r\n\r\nVM is not ready yet (" +
-      stage +
-      ")\r\n",
+        stage +
+        ")\r\n",
     );
     return;
   }
@@ -769,30 +773,30 @@ async function handleExecUpgrade(getState, req, socket, head) {
       cwd: toGuestCwd(spec.cwd),
       ...(spec.pty
         ? {
-          pty: true,
-          cols: spec.cols || 80,
-          rows: spec.rows || 24,
-          term: spec.term || "xterm-256color",
-        }
+            pty: true,
+            cols: spec.cols || 80,
+            rows: spec.rows || 24,
+            term: spec.term || "xterm-256color",
+          }
         : { pty: false }),
     });
   } catch (err) {
     socket.end(
       "HTTP/1.1 500 Internal Server Error\r\n\r\n" +
-      String(err?.message || err) +
-      "\r\n",
+        String(err?.message || err) +
+        "\r\n",
     );
     return;
   }
 
   if (socket.destroyed) {
-    proc.close?.().catch(() => { });
+    proc.close?.().catch(() => {});
     return;
   }
 
   socket.on("error", (err) => {
     logDaemon("exec client socket error (" + cmdLabel + "): " + err.message);
-    proc.close?.().catch(() => { });
+    proc.close?.().catch(() => {});
     socket.destroy();
   });
   socket.write(
@@ -804,34 +808,34 @@ async function handleExecUpgrade(getState, req, socket, head) {
 
     attachFrameParser(socket, head, (type, payload) => {
       if (type === FRAME.DATA) {
-        if (spec.pty) proc.write(payload).catch(() => { });
-        else stdinWriter?.write(payload).catch(() => { });
+        if (spec.pty) proc.write(payload).catch(() => {});
+        else stdinWriter?.write(payload).catch(() => {});
       } else if (type === FRAME.RESIZE && spec.pty && payload.length >= 4) {
         proc.resize(payload.readUInt16BE(0), payload.readUInt16BE(2));
       } else if (type === FRAME.EOF && !spec.pty) {
-        stdinWriter?.close().catch(() => { });
+        stdinWriter?.close().catch(() => {});
       }
     });
 
     socket.on("close", () => {
-      proc.close?.().catch(() => { });
+      proc.close?.().catch(() => {});
     });
 
     const pumpStream = (stream, frameType) =>
       stream
         ? (async () => {
-          for await (const chunk of stream) {
-            writeFrame(socket, frameType, Buffer.from(chunk));
-          }
-        })().catch(() => { })
+            for await (const chunk of stream) {
+              writeFrame(socket, frameType, Buffer.from(chunk));
+            }
+          })().catch(() => {})
         : Promise.resolve();
 
     const pumps = spec.pty
       ? [pumpStream(proc.output, FRAME.DATA)]
       : [
-        pumpStream(proc.stdout, FRAME.DATA),
-        pumpStream(proc.stderr, FRAME.STDERR),
-      ];
+          pumpStream(proc.stdout, FRAME.DATA),
+          pumpStream(proc.stderr, FRAME.STDERR),
+        ];
 
     const end = await proc.ended;
     await Promise.all(pumps);
@@ -847,7 +851,7 @@ async function handleExecUpgrade(getState, req, socket, head) {
     );
     writeExitFrame(socket, 1);
     socket.end();
-    proc.close?.().catch(() => { });
+    proc.close?.().catch(() => {});
   }
 }
 
@@ -871,10 +875,10 @@ function createPortSyncer(vm) {
         for (const c of await res.json()) {
           const infoRes = await vm.fetch(
             "http://localhost:" +
-            DOCKER_TCP_PORT +
-            "/containers/" +
-            c.Id +
-            "/json",
+              DOCKER_TCP_PORT +
+              "/containers/" +
+              c.Id +
+              "/json",
           );
           if (!infoRes.ok) continue;
           const info = await infoRes.json();
@@ -917,7 +921,7 @@ function createPortSyncer(vm) {
             { pty: false, user: "root" },
           );
           if (stopped) {
-            sp.close?.().catch(() => { });
+            sp.close?.().catch(() => {});
             return;
           }
           guestSocats.set(hostPort, sp);
@@ -926,12 +930,12 @@ function createPortSyncer(vm) {
               if (guestSocats.get(hostPort) === sp)
                 guestSocats.delete(hostPort);
             })
-            .catch(() => { });
+            .catch(() => {});
         }
       }
       for (const [hostPort, sp] of guestSocats.entries()) {
         if (!neededBridges.has(hostPort)) {
-          sp.close?.().catch(() => { });
+          sp.close?.().catch(() => {});
           guestSocats.delete(hostPort);
         }
       }
@@ -1001,7 +1005,7 @@ function createPortSyncer(vm) {
       stopped = true;
       clearTimeout(timer);
       for (const srv of activeForwards.values()) srv.close();
-      for (const sp of guestSocats.values()) sp.close?.().catch(() => { });
+      for (const sp of guestSocats.values()) sp.close?.().catch(() => {});
     },
   };
 }
@@ -1035,10 +1039,10 @@ async function runDaemon({ cpus, memoryMiB, diskSizeGB }) {
     portSyncer?.stop();
     try {
       ctlServer.close();
-    } catch { }
+    } catch {}
     dockerUnixForwarder?.close();
     dockerTcpForwarder?.close();
-    socatProc?.close?.().catch(() => { });
+    socatProc?.close?.().catch(() => {});
     setTimeout(() => {
       logDaemon("Shutdown timed out, forcing exit.");
       cleanupStateFiles();
@@ -1078,7 +1082,7 @@ async function runDaemon({ cpus, memoryMiB, diskSizeGB }) {
         if (result.exitCode !== 0) {
           logDaemon(
             "Guest shutdown cleanup failed: " +
-            (result.stderr || "exit " + result.exitCode),
+              (result.stderr || "exit " + result.exitCode),
           );
           exitCode = 1;
         }
@@ -1225,7 +1229,7 @@ async function getDaemonStatus() {
     let body = "";
     for await (const chunk of res) body += chunk;
     if (res.statusCode === 200) return JSON.parse(body);
-  } catch { }
+  } catch {}
   return null;
 }
 
@@ -1240,7 +1244,7 @@ async function stopVm({ quiet = false } = {}) {
       if (!quiet) process.stdout.write(chunk);
     }
     stoppedViaCtl = true;
-  } catch { }
+  } catch {}
 
   if (pid && isDaemonProcess(pid)) {
     if (!stoppedViaCtl && !quiet) {
@@ -1250,7 +1254,7 @@ async function stopVm({ quiet = false } = {}) {
       appendLog("[cli] sending SIGTERM to PID " + pid);
       try {
         process.kill(pid, "SIGTERM");
-      } catch { }
+      } catch {}
     }
     const deadline = Date.now() + SHUTDOWN_TIMEOUT_MS + 5000;
     while (isDaemonProcess(pid) && Date.now() < deadline) {
@@ -1260,7 +1264,7 @@ async function stopVm({ quiet = false } = {}) {
       appendLog("[cli] sending SIGKILL to PID " + pid);
       try {
         process.kill(pid, "SIGKILL");
-      } catch { }
+      } catch {}
       const killDeadline = Date.now() + 2000;
       while (isDaemonProcess(pid) && Date.now() < killDeadline) {
         await new Promise((r) => setTimeout(r, 100));
@@ -1278,7 +1282,7 @@ async function stopVm({ quiet = false } = {}) {
   cleanupStateFiles();
   try {
     execFileSync("termux-wake-unlock", [], { stdio: "ignore", timeout: 3000 });
-  } catch { }
+  } catch {}
 }
 
 function runRemoteExec(file, args) {
@@ -1323,7 +1327,7 @@ function runRemoteExec(file, args) {
           process.stdout.off("resize", onResize);
           try {
             process.stdin.setRawMode(false);
-          } catch { }
+          } catch {}
         }
         process.stdin.off("data", onStdinData);
         process.stdin.off("end", onStdinEnd);
@@ -1403,8 +1407,8 @@ function parseStartOptions(args) {
     if (!match) {
       throw new Error(
         "Unknown start option: " +
-        args[i] +
-        "\nUsage: start [--cpus <count>] [--memory <MiB>] [--disk <GB>]",
+          args[i] +
+          "\nUsage: start [--cpus <count>] [--memory <MiB>] [--disk <GB>]",
       );
     }
     const value = match[2] ?? args[++i];
@@ -1448,7 +1452,7 @@ async function cmdStart(scriptPath, options) {
     if (created) appendLog("[cli] start");
     try {
       execFileSync("termux-wake-lock", [], { stdio: "ignore", timeout: 3000 });
-    } catch { }
+    } catch {}
     const logFd = fs.openSync(LOG_PATH, "a");
     const child = spawn(
       process.execPath,
@@ -1492,7 +1496,7 @@ async function cmdStart(scriptPath, options) {
           .slice(-10)
           .join("\n");
         if (tail) console.error(tail);
-      } catch { }
+      } catch {}
       process.exitCode = 1;
       return;
     }
@@ -1534,8 +1538,8 @@ async function cmdDelete(args) {
   if (!force) {
     const ok = await confirm(
       "This will permanently delete the VM and all data in " +
-      STATE_DIR +
-      ".\nAre you sure you want to proceed? (y/N): ",
+        STATE_DIR +
+        ".\nAre you sure you want to proceed? (y/N): ",
     );
     if (!ok) {
       console.log("Deletion cancelled.");
@@ -1555,8 +1559,8 @@ async function cmdExec(scriptPath, file, args) {
     if (err?.code === "ENOENT" || err?.code === "ECONNREFUSED") {
       console.error(
         "VM is not running. Start it with: node " +
-        path.basename(scriptPath) +
-        " start",
+          path.basename(scriptPath) +
+          " start",
       );
     } else {
       console.error(err?.message || err);
