@@ -49,6 +49,11 @@ const PERSISTENT_LAYOUT = Object.freeze({
         disk: "state/var-lib-docker",
         marker: "var-lib-docker",
       },
+      {
+        guest: "/var/lib/rancher",
+        disk: "state/var-lib-rancher",
+        marker: "var-lib-rancher",
+      },
     ]),
   }),
 });
@@ -64,6 +69,57 @@ const DEFAULT_MEMORY_MIB = 4096;
 const START_TIMEOUT_MS = 5 * 60 * 1000;
 const SHUTDOWN_TIMEOUT_MS = 30 * 1000;
 const GUEST_DOCKER_BIN = "/usr/local/bin/docker";
+const K3S_VERSION = "v1.37.2+k3s1";
+const K3S_SHA256 =
+  "a779ccf1e5e2e33a62f5a29c2f1c0bbf99431e100579d4c10f0aa0742a6aa84b";
+const K3S_DOWNLOAD_URL =
+  "https://github.com/k3s-io/k3s/releases/download/" +
+  encodeURIComponent(K3S_VERSION) +
+  "/k3s-arm64";
+const K3S_PROCESS_CHECK =
+  'ps -eo stat=,comm=,args= | awk \'$1 !~ /^Z/ && ($2 == "k3s-server" || ($2 == "k3s" && $4 == "server")) { found=1 } END { exit !found }\'';
+const K3S_API_CHECK =
+  "/usr/local/bin/k3s kubectl get namespaces --request-timeout=5s >/dev/null 2>&1";
+const K3S_SHIM_PIDS =
+  'ps -eo stat=,pid=,comm=,args= | awk \'$1 !~ /^Z/ && $3 == "containerd-shim" && index($0, "/var/lib/rancher/k3s/data/") && index($0, "/run/k3s/containerd/containerd.sock") { print $2 }\'';
+const K3S_CONTAINERD_PIDS =
+  'ps -eo stat=,pid=,comm=,args= | awk \'$1 !~ /^Z/ && $3 == "containerd" && index($0, "/var/lib/rancher/k3s/data/") { print $2 }\'';
+const K3S_STOP_FUNCTION = [
+  "stop_k3s() {",
+  "  wait_seconds=${1:-30}",
+  `  if ! ${K3S_PROCESS_CHECK} && [ -z "$(${K3S_SHIM_PIDS})" ] && [ -z "$(${K3S_CONTAINERD_PIDS})" ]; then`,
+  '    echo "k3s is already stopped."',
+  "    return 0",
+  "  fi",
+  `  if ${K3S_PROCESS_CHECK}; then`,
+  "    pkill -TERM -x k3s-server || true",
+  "    pkill -TERM -f '^/usr/local/bin/k3s server' || true",
+  "  fi",
+  "  attempt=0",
+  `  while ${K3S_PROCESS_CHECK} && [ "$attempt" -lt "$wait_seconds" ]; do sleep 1; attempt=$((attempt + 1)); done`,
+  `  if ${K3S_PROCESS_CHECK}; then pkill -KILL -x k3s-server || true; pkill -KILL -f '^/usr/local/bin/k3s server' || true; fi`,
+  `  if ${K3S_PROCESS_CHECK}; then echo "k3s did not stop." >&2; return 1; fi`,
+  `  for p in $(${K3S_SHIM_PIDS}); do pkill -KILL -P "$p" || true; kill -KILL "$p" || true; done`,
+  `  for p in $(${K3S_CONTAINERD_PIDS}); do kill -TERM "$p" || true; done`,
+  "  attempt=0",
+  `  while [ -n "$(${K3S_CONTAINERD_PIDS})" ] && [ "$attempt" -lt 5 ]; do sleep 1; attempt=$((attempt + 1)); done`,
+  `  for p in $(${K3S_CONTAINERD_PIDS}); do kill -KILL "$p" || true; done`,
+  `  if [ -n "$(${K3S_SHIM_PIDS})" ] || [ -n "$(${K3S_CONTAINERD_PIDS})" ]; then echo "k3s containers did not stop." >&2; return 1; fi`,
+  "  echo 'k3s stopped.'",
+  "}",
+].join("\n");
+const K3S_CGROUP_SETUP = [
+  "touch /etc/fstab",
+  'if ! awk \'$1 !~ /^#/ && ($3 == "cgroup" || $3 == "cgroup2") { found=1 } END { exit !found }\' /etc/fstab; then',
+  "  printf '\\ncgroup2 /sys/fs/cgroup cgroup2 noauto,nosuid,nodev,noexec 0 0\\n' >> /etc/fstab",
+  "fi",
+  "for controller in cpu pids; do",
+  '  path="/sys/fs/cgroup/$controller"',
+  '  if mountpoint -q "$path" && grep -F " $path " /proc/self/mountinfo | grep -q " - cgroup "; then',
+  '    if ! umount "$path"; then echo "Could not release legacy cgroup v1 mount: $path" >&2; fi',
+  "  fi",
+  "done",
+].join("\n");
 
 const FRAME = { DATA: 0, STDERR: 1, RESIZE: 2, EOF: 3, EXIT: 4 };
 
@@ -716,7 +772,7 @@ async function handleExecUpgrade(getState, req, socket, head) {
   }
 
   const cmdLabel = spec.file
-    ? [spec.file, ...(spec.args || [])].join(" ")
+    ? [spec.file, ...(spec.args || [])].join(" ").slice(0, 20)
     : "<shell>";
   logDaemon("exec: " + cmdLabel + (spec.pty ? " (pty)" : ""));
 
@@ -1010,6 +1066,8 @@ async function runDaemon({ cpus, memoryMiB, diskSizeGB }) {
             "-c",
             [
               "failed=0",
+              K3S_STOP_FUNCTION,
+              "stop_k3s 30 || failed=1",
               "if ! service docker stop; then echo 'Docker service stop failed' >&2; failed=1; fi",
               "attempts=0",
               "until sync; do",
@@ -1017,7 +1075,7 @@ async function runDaemon({ cpus, memoryMiB, diskSizeGB }) {
               '  if [ "$attempts" -ge 5 ]; then echo "sync failed" >&2; failed=1; break; fi',
               "  sleep 1",
               "done",
-              "for mount in /var/lib/docker /var/cache/apt /var/lib/apt /var/lib/dpkg /etc /mnt/docker-data; do",
+              "for mount in /var/lib/rancher /var/lib/docker /var/cache/apt /var/lib/apt /var/lib/dpkg /etc /mnt/docker-data; do",
               "  attempts=0",
               '  while mountpoint -q "$mount"; do',
               '    if umount "$mount"; then break; fi',
@@ -1520,6 +1578,65 @@ async function cmdExec(scriptPath, file, args) {
   }
 }
 
+async function cmdK3s(scriptPath, action) {
+  const isRunning = K3S_PROCESS_CHECK;
+  const scripts = {
+    install: [
+      "set -eu",
+      K3S_CGROUP_SETUP,
+      "if ! command -v curl >/dev/null 2>&1; then",
+      "  apt-get update",
+      "  DEBIAN_FRONTEND=noninteractive apt-get install -y curl ca-certificates",
+      "fi",
+      "if [ ! -x /usr/local/bin/k3s ]; then",
+      "  tmp=$(mktemp)",
+      "  trap 'rm -f \"$tmp\"' EXIT",
+      `  curl -fL --retry 3 -o "$tmp" "${K3S_DOWNLOAD_URL}"`,
+      `  printf '%s  %s\\n' "${K3S_SHA256}" "$tmp" | sha256sum -c -`,
+      '  install -m 755 "$tmp" /usr/local/bin/k3s',
+      "fi",
+      `echo "k3s ${K3S_VERSION} installed; /var/lib/rancher is on the persistent disk."`,
+    ].join("\n"),
+    start: [
+      "set -eu",
+      '[ -x /usr/local/bin/k3s ] || { echo "k3s is not installed; run k3s install first." >&2; exit 1; }',
+      `if ${isRunning}; then echo "k3s is already running."; exit 0; fi`,
+      K3S_CGROUP_SETUP,
+      "attempt=0",
+      'until grep -qw cpu /sys/fs/cgroup/cgroup.controllers 2>/dev/null || [ "$attempt" -ge 10 ]; do sleep 1; attempt=$((attempt + 1)); done',
+      'for controller in cpu cpuset; do grep -qw "$controller" /sys/fs/cgroup/cgroup.controllers 2>/dev/null || { echo "k3s needs the cpu and cpuset cgroup v2 controllers; start the VM with 2 or more CPUs." >&2; exit 1; }; done',
+      "mkdir -p /var/log",
+      "touch /var/log/k3s.log",
+      "setsid -f /usr/local/bin/k3s server --write-kubeconfig-mode 644 --disable traefik,servicelb,metrics-server,local-storage,gateway-api-crd >>/var/log/k3s.log 2>&1 </dev/null",
+      "attempt=0",
+      `until ${K3S_API_CHECK}; do`,
+      `  if ! ${isRunning}; then tail -n 20 /var/log/k3s.log; echo "k3s exited before the API responded." >&2; exit 1; fi`,
+      '  if [ "$attempt" -ge 150 ]; then tail -n 20 /var/log/k3s.log; echo "k3s API did not respond within 5 minutes." >&2; exit 1; fi',
+      "  sleep 2",
+      "  attempt=$((attempt + 1))",
+      "done",
+      'echo "k3s API is responding; log: /var/log/k3s.log"',
+    ].join("\n"),
+    stop: ["set -eu", K3S_STOP_FUNCTION, "stop_k3s"].join("\n"),
+    status: [
+      "set -eu",
+      `if ${isRunning}; then echo "k3s is running."; else echo "k3s is stopped."; fi`,
+    ].join("\n"),
+    kubeconfig: [
+      "set -eu",
+      '[ -s /etc/rancher/k3s/k3s.yaml ] || { echo "k3s kubeconfig is not available; start the server first." >&2; exit 1; }',
+      "cat /etc/rancher/k3s/k3s.yaml",
+    ].join("\n"),
+  };
+  const script = scripts[action];
+  if (!script) {
+    console.error("Usage: k3s <install|start|stop|status|kubeconfig>");
+    process.exitCode = 2;
+    return;
+  }
+  await cmdExec(scriptPath, "/bin/sh", ["-c", script]);
+}
+
 async function main() {
   const [, scriptPath, subcmd, ...restArgs] = process.argv;
   if (subcmd && subcmd !== "_daemon" && subcmd !== "start") {
@@ -1549,9 +1666,12 @@ async function main() {
     case "docker":
       await cmdExec(scriptPath, GUEST_DOCKER_BIN, restArgs);
       break;
+    case "k3s":
+      await cmdK3s(scriptPath, restArgs[0]);
+      break;
     default:
       console.log(
-        "Usage: unkernel-docker <start [--cpus <count>] [--memory <MiB>] [--disk <GB>]|stop|status|delete [-f]|exec [cmd ...]|docker ...>",
+        "Usage: unkernel-docker <start [--cpus <count>] [--memory <MiB>] [--disk <GB>]|stop|status|delete [-f]|exec [cmd ...]|docker ...|k3s install|start|stop|status|kubeconfig>",
       );
   }
 }

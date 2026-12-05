@@ -75,6 +75,29 @@ Exposed ports (`>= 1024`) are automatically forwarded to `127.0.0.1:<port>` on t
 | `node ./docker-vm.mjs docker <args...>` | Run `docker` inside the VM (passes TTY, stdin, and `$HOME`-relative `cwd`) |
 | `node ./docker-vm.mjs stop`             | Gracefully stop Docker, unmount the data disk, and shut down the VM        |
 | `node ./docker-vm.mjs delete [-f]`      | Stop the VM if running and delete all state in `~/.unkernel-docker`        |
+| `node ./docker-vm.mjs k3s install`      | Install the pinned k3s server in the guest                                 |
+| `node ./docker-vm.mjs k3s start`        | Start the single-node k3s server                                           |
+| `node ./docker-vm.mjs k3s stop`         | Stop k3s and its containers                                                |
+| `node ./docker-vm.mjs k3s status`       | Show whether the k3s server is running                                     |
+| `node ./docker-vm.mjs k3s kubeconfig`   | Print the guest kubeconfig                                                 |
+
+Run k3s commands while the VM is running. `/usr/local/bin` and
+`/var/lib/rancher` are stored on the persistent disk; the latter holds k3s's
+SQLite/Kine datastore and container data. Installation and cluster data
+survive VM reboots; k3s itself does not automatically start after a VM
+reboot, so run `k3s start` when needed. The k3s server requires at least 2 VM
+CPUs.
+`k3s install` records the cgroup v2 mount in `/etc/fstab`, so Debian's Docker
+init script skips creating conflicting legacy cgroup v1 mounts on later boots.
+Save a kubeconfig for host-side `kubectl` with:
+
+```sh
+mkdir -p ~/.kube
+node ./docker-vm.mjs k3s kubeconfig > ~/.kube/unkernel-k3s.yaml
+KUBECONFIG=~/.kube/unkernel-k3s.yaml kubectl get nodes
+```
+
+The VM's port forwarder makes the guest API available at `127.0.0.1:6443`.
 
 `start` accepts `--cpus <count>` to set guest CPUs (default: `4`),
 `--memory <MiB>` to set guest memory (default: `4096` MiB), and
