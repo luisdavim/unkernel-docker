@@ -14,7 +14,7 @@
   "keywords": [],
   "type": "module",
   "dependencies": {
-    "unkernel": "^0.3.0-261202-b033dc7"
+    "unkernel": "^0.3.0-261208-e33fa0c"
   },
   "devDependencies": {
     "prettier": "^3.10.2"
