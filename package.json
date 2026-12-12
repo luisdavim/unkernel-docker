@@ -2,6 +2,10 @@
   "name": "unkernel-docker",
   "version": "1.0.1",
   "description": "",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/luisdavim/unkernel-docker"
+  },
   "main": "docker-vm.mjs",
   "bin": {
     "unkernel-docker": "./docker-vm.mjs"
