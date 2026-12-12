@@ -33,6 +33,16 @@ Install npm dependencies in this repository:
 npm install
 ```
 
+Install the published package globally to use the `unkernel-docker` command:
+
+```sh
+npm install -g unkernel-docker
+unkernel-docker start
+```
+
+Releases are published to npm by GitHub Actions when a `v*` tag matches the
+version in `package.json` (for example, version `1.0.2` with tag `v1.0.2`).
+
 ## Quick Start
 
 Start the VM in the background:
