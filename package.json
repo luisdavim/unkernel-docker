@@ -3,6 +3,12 @@
   "version": "1.0.0",
   "description": "",
   "main": "docker-vm.mjs",
+  "bin": {
+    "unkernel-docker": "./docker-vm.mjs"
+  },
+  "files": [
+    "docker-vm.mjs"
+  ],
   "engines": {
     "node": ">=24"
   },
